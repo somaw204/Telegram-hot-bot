@@ -1,0 +1,765 @@
+import asyncio
+import datetime
+import json
+import logging
+import psutil
+import requests
+import socket
+from io import BytesIO
+
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import PyMongoError
+from telebot import types
+from telebot.async_telebot import AsyncTeleBot
+
+
+# --- Configuration ---
+TELEGRAM_BOT_TOKEN = "7023539806:AAGKU8K_cssPYubPev5jiJmwe0Z4mv9TCdU"
+SHOPIAS1S_API_KEY = "14f0eff9c18c7441cbdf78029e34ca17"
+SHOPIAS1S_API_BASE_URL = "https://shopvia1s.com/api/"
+muamail = "70aacfbc6b6a92d4212dd93e7e7094442e9251e7"
+
+PRODUCT_ID_TO_BUY_1 = 6
+PRODUCT_COST_POINTS_1 = 2
+PRODUCT_ID_TO_BUY_2 = 2
+PRODUCT_COST_POINTS_2 = 2
+PRODUCT_ID_TO_BUY_3 = 22781
+PRODUCT_COST_POINTS_3 = 2
+PRODUCT_ID_TO_BUY_4 = 24540
+PRODUCT_COST_POINTS_4 = 2
+PRODUCT_ID_TO_BUY_5 = 5
+PRODUCT_COST_POINTS_5 = 5
+
+MONGO_URI = "mongodb+srv://10elegant:Q2WuX4CE5V9ONcrh@cluster0.bvic6dc.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0&tlsAllowInvalidCertificates=true"
+MONGO_DB_NAME = "telegram_bot_db"
+MONGO_COLLECTION_NAME = "users"
+MONGO_EMAIL_COLLECTION_NAME = "email_accounts"
+
+DEFAULT_START_BALANCE = 0
+ADMIN_USER_IDS = [7867569326, 7608643035, 5309088318]
+MAINTENANCE_MODE = False
+
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+
+bot = AsyncTeleBot(TELEGRAM_BOT_TOKEN, parse_mode="Markdown")
+
+db_collection = None
+email_collection = None
+
+
+# --- Database Functions ---
+async def get_user_data(user_id: int):
+    try:
+        return await db_collection.find_one({"_id": user_id})
+    except PyMongoError as e:
+        logger.error(f"MongoDB error while getting user data for {user_id}: {e}")
+        return None
+
+
+async def get_all_user_ids():
+    try:
+        users = await db_collection.find({}, {"_id": 1}).to_list(length=None)
+        return [user["_id"] for user in users]
+    except PyMongoError as e:
+        logger.error(f"MongoDB error while getting all user IDs: {e}")
+        return []
+
+
+async def get_all_users():
+    try:
+        return await db_collection.find({}, {"_id": 1, "username": 1, "balance": 1}).to_list(length=None)
+    except PyMongoError as e:
+        logger.error(f"MongoDB error while retrieving all users: {e}")
+        return []
+
+
+async def create_user_if_not_exists(user_id: int, username: str):
+    try:
+        result = await db_collection.update_one(
+            {"_id": user_id},
+            {"$setOnInsert": {"username": username, "balance": DEFAULT_START_BALANCE}},
+            upsert=True,
+        )
+        return bool(result.upserted_id)
+    except PyMongoError as e:
+        logger.error(f"MongoDB error while creating user {user_id}: {e}")
+        return False
+
+
+async def update_user_balance(user_id: int, amount: int):
+    try:
+        user = await get_user_data(user_id)
+        if not user:
+            return False
+        new_balance = max(0, user.get("balance", 0) + amount)
+        result = await db_collection.update_one({"_id": user_id}, {"$set": {"balance": new_balance}})
+        return result.matched_count > 0
+    except PyMongoError as e:
+        logger.error(f"MongoDB error while updating balance for {user_id}: {e}")
+        return False
+
+
+async def store_email_accounts(file_text: str, email_type: str) -> int:
+    try:
+        lines = file_text.strip().split("\n")
+        stored = 0
+        for line in lines:
+            line = line.strip()
+            if line and "|" in line:
+                doc = {
+                    "full_line": line,
+                    "email_type": email_type,
+                    "created_at": datetime.datetime.utcnow(),
+                    "sold": False,
+                }
+                existing = await email_collection.find_one({"full_line": line})
+                if not existing:
+                    await email_collection.insert_one(doc)
+                    stored += 1
+        return stored
+    except Exception as e:
+        logger.error(f"Error storing email accounts: {e}")
+        return 0
+
+
+async def get_available_email(email_type: str):
+    try:
+        doc = await email_collection.find_one_and_update(
+            {"email_type": email_type, "sold": False},
+            {"$set": {"sold": True, "sold_at": datetime.datetime.utcnow()}},
+            return_document=True,
+        )
+        if doc:
+            return doc["full_line"]
+        return None
+    except Exception as e:
+        logger.error(f"Error getting available email: {e}")
+        return None
+
+
+async def get_email_stock_count(email_type: str):
+    try:
+        return await email_collection.count_documents({"email_type": email_type, "sold": False})
+    except Exception as e:
+        logger.error(f"Error getting email stock count: {e}")
+        return 0
+
+
+# --- API Interaction Functions ---
+async def get_account_info_api():
+    params = {"api_key": SHOPIAS1S_API_KEY}
+    try:
+        response = await asyncio.to_thread(requests.get, f"{SHOPIAS1S_API_BASE_URL}profile.php", params=params)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Request to get account info failed: {e}")
+        return None
+
+
+async def purchase_product_api(product_id, amount=1):
+    if product_id in [PRODUCT_ID_TO_BUY_1, PRODUCT_ID_TO_BUY_2, PRODUCT_ID_TO_BUY_5]:
+        try:
+            params = {"api_key": muamail, "id": product_id, "quantity": amount}
+            response = await asyncio.to_thread(requests.get, "https://api.muamail.store/products/buy/", params=params)
+            response.raise_for_status()
+            result = response.json()
+            return {
+                "status": "success" if result.get("is_success") else "fail",
+                "data": result.get("data", []),
+                "msg": result.get("message", "Unknown response from Muamail API"),
+            }
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Muamail API request failed: {e}")
+            return None
+    else:
+        payload = {
+            "action": "buyProduct",
+            "id": product_id,
+            "amount": amount,
+            "api_key": SHOPIAS1S_API_KEY,
+        }
+        try:
+            response = await asyncio.to_thread(requests.post, f"{SHOPIAS1S_API_BASE_URL}buy_product", data=payload)
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Shopvia1s API request failed: {e}")
+            return None
+
+
+# --- Telegram Bot Handlers ---
+
+
+@bot.message_handler(commands=["start"])
+async def send_welcome(message: types.Message):
+    if MAINTENANCE_MODE and message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🛠️ The bot is currently under **maintenance**. Please try again later. For urgent support, contact @promailbuysupport.")
+        return
+    user_id = message.from_user.id
+    username = message.from_user.username or message.from_user.full_name
+    await create_user_if_not_exists(user_id, username)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("🚀 Explore Dashboard 🚀", callback_data="dashboard"))
+    await bot.reply_to(
+        message,
+        "Hello there! Welcome to the **Bot**! 🎉\n\nYour account has been initialized. Let's get started. What would you like to do today?",
+        reply_markup=markup,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "dashboard")
+async def show_dashboard(call: types.CallbackQuery):
+    if MAINTENANCE_MODE and call.from_user.id not in ADMIN_USER_IDS:
+        await bot.answer_callback_query(call.id, "🛠️ The bot is currently under maintenance. Please try again later.", show_alert=True)
+        await bot.edit_message_text(
+            "🛠️ The bot is currently under **maintenance**. Please try again later. For urgent support, contact @promailbuysupport.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+
+    user_first_name = call.from_user.first_name or "there"
+    current_hour = datetime.datetime.now().hour
+    greeting = "Good morning" if 5 <= current_hour < 12 else "Good afternoon" if 12 <= current_hour < 18 else "Good evening"
+    dashboard_text = (
+        f"👋 {greeting}, **{user_first_name}**!\n"
+        "Welcome back to your **central control panel**.\n"
+        "Here, you can effortlessly manage your account and access all our premium services.\n\n"
+        "Ready to streamline your experience? **Choose an action below** 👇"
+    )
+
+    outlook_stock = await get_email_stock_count("outlook")
+    hotmail_stock = await get_email_stock_count("hotmail")
+    gmail_stock = await get_email_stock_count("gmail")
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("💰 Check My Points Balance", callback_data="check_points_balance"))
+    markup.row(
+        types.InlineKeyboardButton(f"Buy Hotmail ({PRODUCT_COST_POINTS_1} pt) [{hotmail_stock}]", callback_data=f"buy_product_{PRODUCT_ID_TO_BUY_1}"),
+        types.InlineKeyboardButton(f"Buy Outlook ({PRODUCT_COST_POINTS_2} pt) [{outlook_stock}]", callback_data=f"buy_product_{PRODUCT_ID_TO_BUY_2}"),
+    )
+    markup.add(types.InlineKeyboardButton(f"Gmail ({PRODUCT_COST_POINTS_5} pt) [{gmail_stock}]", callback_data=f"buy_product_{PRODUCT_ID_TO_BUY_5}"))
+
+    await bot.edit_message_text(
+        dashboard_text,
+        chat_id=call.message.chat.id,
+        message_id=call.message.message_id,
+        reply_markup=markup,
+    )
+    await bot.answer_callback_query(call.id, "Dashboard loaded!")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "check_points_balance")
+async def check_points_balance_callback(call: types.CallbackQuery):
+    await bot.answer_callback_query(call.id, "Checking your points balance...", show_alert=False)
+    if MAINTENANCE_MODE and call.from_user.id not in ADMIN_USER_IDS:
+        await bot.edit_message_text(
+            "🛠️ The bot is currently under **maintenance**. Please try again later. For urgent support, contact @promailbuysupport.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+    user_id = call.from_user.id
+    user_data = await get_user_data(user_id)
+    if user_data:
+        balance = user_data.get("balance", 0)
+        msg = f"🌟 **Your Current Points Balance**: `{balance}` points 🌟"
+    else:
+        msg = "❌ **Error: Could not find your account in the database.** Please try /start again."
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+    await bot.edit_message_text(msg, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("buy_product_"))
+async def buy_product_callback(call: types.CallbackQuery):
+    await bot.answer_callback_query(call.id, "Attempting to process your request...", show_alert=False)
+    if MAINTENANCE_MODE and call.from_user.id not in ADMIN_USER_IDS:
+        await bot.edit_message_text(
+            "🛠️ The bot is currently under **maintenance**. Please try again later.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+
+    product_id_str = call.data.split('_')[-1]
+    try:
+        product_id = int(product_id_str)
+    except ValueError:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+        await bot.edit_message_text(
+            "❌ **Error**: Invalid product ID format.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=markup,
+        )
+        return
+
+    cost = None
+    email_type = None
+    use_local_storage = False
+    if product_id == PRODUCT_ID_TO_BUY_1:
+        cost = PRODUCT_COST_POINTS_1
+        email_type = "hotmail"
+        use_local_storage = True
+    elif product_id == PRODUCT_ID_TO_BUY_2:
+        cost = PRODUCT_COST_POINTS_2
+        email_type = "outlook"
+        use_local_storage = True
+    elif product_id == PRODUCT_ID_TO_BUY_5:
+        cost = PRODUCT_COST_POINTS_5
+        email_type = "gmail"
+        use_local_storage = True
+    else:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+        await bot.edit_message_text(
+            "❌ **Error**: This product is not recognized.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=markup,
+        )
+        return
+
+    user_id = call.from_user.id
+    user_data = await get_user_data(user_id)
+    if not user_data or user_data.get("balance", 0) < cost:
+        balance = user_data.get("balance", 0) if user_data else 0
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+        await bot.answer_callback_query(call.id, f"Insufficient points! You need {cost} points. Your balance: {balance}", show_alert=True)
+        await bot.edit_message_text(
+            f"❌ **Purchase Failed: Insufficient Points!** ❌\n\nYou need `{cost}` points but your balance is `{balance}` points.\n\nContact @promailbuysupport to deposit.",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=markup,
+        )
+        return
+
+    if use_local_storage:
+        stock_count = await get_email_stock_count(email_type)
+        if stock_count == 0:
+            markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+            await bot.edit_message_text(
+                f"❌ **Out of Stock!**\n\nNo {email_type.title()} accounts available.\nPlease try again later.",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=markup,
+            )
+            return
+        email_account = await get_available_email(email_type)
+        if email_account:
+            await update_user_balance(user_id, -cost)
+            updated_user = await get_user_data(user_id)
+            new_balance = updated_user.get("balance") if updated_user else "N/A"
+            extracted_email = email_account.split("|", 1)[0]
+            msg = (
+                f"🎉 **Purchase Successful!** 🎉\n\n"
+                f"Email : `{extracted_email}`\n\n"
+                f"**{email_type.title()} Account**: `{email_account}`\n\n"
+                f"Your new balance: `{new_balance}` points."
+            )
+        else:
+            msg = "❌ **Error**: Failed to retrieve account. Please try again."
+    else:
+        purchase_response = await purchase_product_api(product_id, amount=1)
+        if purchase_response and purchase_response.get("status") == "success":
+            await update_user_balance(user_id, -cost)
+            data_content = purchase_response.get("data")
+            updated_user = await get_user_data(user_id)
+            new_balance = updated_user.get("balance") if updated_user else "N/A"
+            if data_content and isinstance(data_content, list) and data_content:
+                mail_data_str = "\n".join(data_content)
+                extracted_email = data_content[0].split("|", 1)[0]
+                msg = (
+                    f"🎉 **Purchase Successful!** 🎉\n\n"
+                    f"Email : `{extracted_email}`\n\n"
+                    f"**Product ID {product_id} Mail**: `{mail_data_str}`\n\n"
+                    f"Your new balance: `{new_balance}` points."
+                )
+            else:
+                msg = (
+                    f"🎉 **Purchase Successful, but no data found from API!** 🎉\n\n"
+                    f"Your new balance: `{new_balance}` points."
+                )
+        else:
+            error_msg = "Unknown error" if not purchase_response else purchase_response.get("msg", "Unknown error")
+            msg = (
+                f"❌ **Purchase Failed.** ❌\n\n"
+                f"API Message: `{error_msg}`\n\n"
+                f"No points were deducted."
+            )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="dashboard"))
+    await bot.edit_message_text(msg, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=markup)
+
+
+@bot.message_handler(commands=["up"])
+async def upload_emails_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await bot.reply_to(message, "Please reply to a text file with `/up` command.\n\nFormat should be:\nemail|password")
+        return
+    document = message.reply_to_message.document
+    if not document.file_name.endswith('.txt'):
+        await bot.reply_to(message, " Please upload a .txt file only.")
+        return
+    try:
+        file = await bot.get_file(document.file_id)
+        file_content = await bot.download_file(file.file_path)
+        try:
+            file_text = file_content.decode('utf-8')
+        except UnicodeDecodeError:
+            await bot.reply_to(
+                message, "❌ Error decoding file. Please ensure the file is UTF-8 encoded."
+            )
+            return
+        lines = file_text.strip().split('\n')
+        if not lines:
+            await bot.reply_to(message, " Empty file or invalid format.")
+            return
+        first_line = lines[0].strip()
+        if '|' not in first_line:
+            await bot.reply_to(message, " Invalid format. Expected format: email|password")
+            return
+        email_part = first_line.split('|')[0].strip()
+        if '@outlook.com' in email_part.lower():
+            email_type = 'outlook'
+        elif '@hotmail.com' in email_part.lower():
+            email_type = 'hotmail'
+        elif '@gmail.com' in email_part.lower():
+            email_type = 'gmail'
+        else:
+            await bot.reply_to(message, " Only @outlook.com and @hotmail.com emails are supported.")
+            return
+        stored_count = await store_email_accounts(file_text, email_type)
+        total_lines = len([line for line in lines if line.strip() and '|' in line])
+        await bot.reply_to(message, f"**Upload Successful!** ✅\n\n**Email Type**: {email_type.title()}\n**Total Lines**: {total_lines}\n**New Accounts Stored**: {stored_count}\n**Duplicates Skipped**: {total_lines - stored_count}")
+    except Exception as e:
+        logger.error(f"Error in upload_emails_command: {e}")
+        await bot.reply_to(message, "❌ Error processing file. Please check the format and try again.")
+
+
+@bot.message_handler(commands=["stock"])
+async def check_stock_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    outlook_stock = await get_email_stock_count("outlook")
+    hotmail_stock = await get_email_stock_count("hotmail")
+    gmail_stock = await get_email_stock_count("gmail")
+    await bot.reply_to(
+        message,
+        f"**Current Stock Status**\n\n**Outlook Accounts**: `{outlook_stock}`\n**Hotmail Accounts**: `{hotmail_stock}`\n**Gmail Accounts**: `{gmail_stock}`",
+    )
+
+
+async def create_accounts_file(accounts: list) -> BytesIO:
+    file_content = "\n".join(accounts)
+    file_buffer = BytesIO()
+    file_buffer.write(file_content.encode('utf-8'))
+    file_buffer.seek(0)
+    return file_buffer
+
+
+@bot.message_handler(commands=["buy"])
+async def bulk_buy_command(message: types.Message):
+    if MAINTENANCE_MODE and message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🛠️ The bot is currently under **maintenance**. Please try again later.")
+        return
+    args = message.text.split()
+    if len(args) != 3:
+        await bot.reply_to(
+            message,
+            "**Usage:**\n`/buy hotmail <quantity>`\n`/buy outlook <quantity>`\n`/buy gmail <quantity>`",
+        )
+        return
+    email_type = args[1].lower()
+    try:
+        quantity = int(args[2])
+    except ValueError:
+        await bot.reply_to(message, "❌ Invalid quantity.")
+        return
+    if email_type not in ["hotmail", "outlook", "gmail"]:
+        await bot.reply_to(message, "Invalid email type. Use 'hotmail', 'outlook' or 'gmail'.")
+        return
+    if quantity <= 0:
+        await bot.reply_to(message, "Quantity must be greater than 0.")
+        return
+    if quantity > 100:
+        await bot.reply_to(message, "❌ Maximum quantity is 100 accounts per purchase.")
+        return
+    user_id = message.from_user.id
+    cost_per_account = (
+        PRODUCT_COST_POINTS_1 if email_type == "hotmail" else PRODUCT_COST_POINTS_2 if email_type == "outlook" else PRODUCT_COST_POINTS_5
+    )
+    total_cost = cost_per_account * quantity
+    user_data = await get_user_data(user_id)
+    if not user_data or user_data.get("balance", 0) < total_cost:
+        balance = user_data.get("balance", 0) if user_data else 0
+        await bot.reply_to(
+            message,
+            f"❌ **Insufficient Points!**\n\n**Required**: `{total_cost}` points ({quantity} × {cost_per_account})\n**Your Balance**: `{balance}` points\n**Needed**: `{total_cost - balance}` more points\n\nContact @promailbuysupport to deposit.",
+        )
+        return
+    stock_count = await get_email_stock_count(email_type)
+    if stock_count < quantity:
+        await bot.reply_to(
+            message,
+            f" **Insufficient Stock!**\n\n**Requested**: {quantity} {email_type} accounts\n**Available**: {stock_count} accounts\n\nPlease reduce your quantity or try again later.",
+        )
+        return
+    processing_msg = await bot.reply_to(
+        message,
+        f"🔄 **Processing your bulk purchase...**\n\n**Type**: {email_type.title()}\n**Quantity**: {quantity}\n**Total Cost**: {total_cost} points\n\nPlease wait...",
+    )
+    purchased_accounts = []
+    for _ in range(quantity):
+        account = await get_available_email(email_type)
+        if account:
+            purchased_accounts.append(account)
+    successful = len(purchased_accounts)
+    if successful == 0:
+        await bot.edit_message_text(
+            " **Purchase Failed!** No accounts could be retrieved.",
+            chat_id=processing_msg.chat.id,
+            message_id=processing_msg.message_id,
+        )
+        return
+    actual_cost = successful * cost_per_account
+    await update_user_balance(user_id, -actual_cost)
+    updated_user = await get_user_data(user_id)
+    new_balance = updated_user.get("balance") if updated_user else "N/A"
+    file_buffer = await create_accounts_file(purchased_accounts)
+    filename = f"{email_type}_accounts_{user_id}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+    file_to_send = types.InputFile(file_buffer, filename)
+    caption = (
+        f" ** Purchase Successful!**\n\n"
+        f"**Email Type**: {email_type.title()}\n"
+        f"**Purchased**: {successful}/{quantity} accounts\n"
+        f"**Cost**: {actual_cost} points\n"
+        f"**New Balance**: {new_balance} points"
+    )
+    await bot.send_document(message.chat.id, file_to_send, caption=caption)
+
+
+@bot.message_handler(commands=["pricing"])
+async def pricing_command(message: types.Message):
+    if MAINTENANCE_MODE and message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🛠️ The bot is currently under **maintenance**. Please try again later.")
+        return
+    hotmail_stock = await get_email_stock_count("hotmail")
+    outlook_stock = await get_email_stock_count("outlook")
+    gmail_stock = await get_email_stock_count("gmail")
+    await bot.reply_to(
+        message,
+        f"**Pricing & Stock Information**\n\n"
+        f"**Hotmail Accounts**\n• Price: `{PRODUCT_COST_POINTS_1}` points each\n• Available: `{hotmail_stock}` accounts\n\n"
+        f"**Outlook Accounts**\n• Price: `{PRODUCT_COST_POINTS_2}` points each\n• Available: `{outlook_stock}` accounts\n\n"
+        f"**Gmail Accounts**\n• Price: `{PRODUCT_COST_POINTS_5}` points each\n• Available: `{gmail_stock}` accounts\n\n"
+        f"Use `/buy (type) (quantity)` to purchase multiple accounts at once.\nExample: `/buy hotmail 10`, `/buy outlook 5`, `/buy gmail 3`\n\n**Maximum**: 100 accounts per purchase\nAccounts will be delivered in a `.txt` file.",
+    )
+
+
+@bot.message_handler(commands=["addpoints"])
+async def add_points_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command. owner @Lebolni ")
+        return
+    args = message.text.split()
+    if len(args) != 3:
+        await bot.reply_to(message, "Usage: `/addpoints <user_id> <amount>` (e.g., `/addpoints 123456789 10`)")
+        return
+    try:
+        target_user_id = int(args[1])
+        amount = int(args[2])
+        if amount <= 0:
+            await bot.reply_to(message, "Please specify a positive amount of points to add.")
+            return
+        user_data = await get_user_data(target_user_id)
+        if not user_data:
+            created = await create_user_if_not_exists(target_user_id, f"UnknownUser_{target_user_id}")
+            if not created:
+                await bot.reply_to(message, f"❌ Could not create user `{target_user_id}`.")
+                return
+        if await update_user_balance(target_user_id, amount):
+            updated = await get_user_data(target_user_id)
+            new_balance = updated.get('balance') if updated else 'N/A'
+            await bot.reply_to(message, f"✅ Successfully added `{amount}` points to user `{target_user_id}`.\nNew balance for user `{target_user_id}`: `{new_balance}` points.")
+        else:
+            await bot.reply_to(message, f"❌ Failed to update points balance for user `{target_user_id}`.")
+    except ValueError:
+        await bot.reply_to(message, "Invalid user ID or amount. Please ensure both are numbers.")
+
+
+@bot.message_handler(commands=["rmvpoints"])
+async def remove_points_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    args = message.text.split()
+    if len(args) != 3:
+        await bot.reply_to(message, "Usage: `/rmvpoints <user_id> <amount>` (e.g., `/rmvpoints 123456789 5`)")
+        return
+    try:
+        target_user_id = int(args[1])
+        amount = int(args[2])
+        if amount <= 0:
+            await bot.reply_to(message, "Please specify a positive amount of points to remove.")
+            return
+        user_data = await get_user_data(target_user_id)
+        if not user_data:
+            await bot.reply_to(message, f"❌ User `{target_user_id}` not found in the database. Cannot remove points.")
+            return
+        if await update_user_balance(target_user_id, -amount):
+            updated = await get_user_data(target_user_id)
+            new_balance = updated.get('balance') if updated else 'N/A'
+            await bot.reply_to(message, f"✅ Successfully removed `{amount}` points from user `{target_user_id}`.\nNew balance for user `{target_user_id}`: `{new_balance}` points.")
+        else:
+            await bot.reply_to(message, f"❌ Failed to update points balance for user `{target_user_id}`.")
+    except ValueError:
+        await bot.reply_to(message, "Invalid user ID or amount. Please ensure both are numbers.")
+
+
+@bot.message_handler(commands=["brd"])
+async def broadcast_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    broadcast_text = ""
+    if message.reply_to_message:
+        broadcast_text = message.reply_to_message.text or ""
+    else:
+        parts = message.text.split(maxsplit=1)
+        if len(parts) > 1:
+            broadcast_text = parts[1]
+    if not broadcast_text:
+        await bot.reply_to(message, "Usage: `/brd <message>` or reply to a message with `/brd`.")
+        return
+    await bot.reply_to(message, "🚀 Starting broadcast...")
+    all_user_ids = await get_all_user_ids()
+    if not all_user_ids:
+        await bot.reply_to(message, "⚠️ No users found in the database to broadcast to.")
+        return
+    successful = 0
+    failed = 0
+    for uid in all_user_ids:
+        try:
+            if uid == message.from_user.id:
+                continue
+            await bot.send_message(uid, broadcast_text)
+            successful += 1
+            await asyncio.sleep(0.05)
+        except Exception as e:
+            logger.error(f"Failed to send broadcast to user {uid}: {e}")
+            failed += 1
+    await bot.reply_to(message, f"✅ Broadcast finished!\nSuccessful sends: `{successful}`\nFailed sends: `{failed}`")
+
+
+@bot.message_handler(commands=["users"])
+async def total_users_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    status_message = await bot.reply_to(message, "📊 Fetching total user count...")
+    all_user_ids = await get_all_user_ids()
+    total_users = len(all_user_ids)
+    await bot.edit_message_text(
+        f"👥 **Total Users**: `{total_users}`",
+        chat_id=status_message.chat.id,
+        message_id=status_message.message_id,
+    )
+
+
+@bot.message_handler(commands=["status"])
+async def status_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    status_message = await bot.reply_to(message, "⚙️ **Fetching system summary...** Please wait.")
+    all_user_ids = await get_all_user_ids()
+    total_users = len(all_user_ids)
+    api_balance_info = await get_account_info_api()
+    shopvia1s_balance_str = "Unavailable ❌"
+    if api_balance_info and api_balance_info.get("status") == "success":
+        shopvia1s_balance_str = f"`{api_balance_info.get('balance', 'N/A')}`"
+    ram = psutil.virtual_memory()
+    ram_total_gb = ram.total / (1024**3)
+    ram_used_gb = ram.used / (1024**3)
+    ram_percent = ram.percent
+    cpu_percent = psutil.cpu_percent(interval=1)
+    system_ip = "Unavailable ❌"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        system_ip = s.getsockname()[0]
+        s.close()
+    except Exception as e:
+        logger.error(f"Failed to fetch system IP address: {e}")
+    summary_text = (
+        "📊 **System Summary** 📊\n\n"
+        f"👥 **Total Users**: `{total_users}`\n"
+        f"💰 **Shopvia1s API Balance**: {shopvia1s_balance_str}\n\n"
+        f"🧠 **RAM Usage**: `{ram_used_gb:.2f}GB / {ram_total_gb:.2f}GB ({ram_percent}%)`\n"
+        f"💻 **CPU Usage**: `{cpu_percent}%`\n"
+        f"🌐 **System IP**: `{system_ip}`\n\n"
+        "✨ *All systems operational.*"
+    )
+    await bot.edit_message_text(summary_text, chat_id=status_message.chat.id, message_id=status_message.message_id)
+
+
+@bot.message_handler(commands=["maintenance"])
+async def maintenance_mode_command(message: types.Message):
+    if message.from_user.id not in ADMIN_USER_IDS:
+        await bot.reply_to(message, "🚫 **Access Denied**: You are not authorized to use this command.")
+        return
+    global MAINTENANCE_MODE
+    args = message.text.split()
+    if len(args) == 2:
+        action = args[1].lower()
+        if action == "on":
+            MAINTENANCE_MODE = True
+            await bot.reply_to(message, "🛠️ **Maintenance Mode is now ON.** All non-admin commands will be temporarily disabled.")
+        elif action == "off":
+            MAINTENANCE_MODE = False
+            await bot.reply_to(message, "✅ **Maintenance Mode is now OFF.** The bot is fully operational again.")
+        else:
+            await bot.reply_to(message, "Usage: `/maintenance <on|off>`")
+    else:
+        status = "**ON** 🛠️" if MAINTENANCE_MODE else "**OFF** ✅"
+        await bot.reply_to(message, f"Current Maintenance Mode status: {status}\nUsage: `/maintenance <on|off>`")
+
+
+# --- Main Entrypoint ---
+
+
+async def main():
+    global db_collection, email_collection
+    try:
+        client = AsyncIOMotorClient(MONGO_URI)
+        db = client[MONGO_DB_NAME]
+        db_collection = db[MONGO_COLLECTION_NAME]
+        email_collection = db[MONGO_EMAIL_COLLECTION_NAME]
+        logger.info(
+            f"Successfully connected to MongoDB database '{MONGO_DB_NAME}' and collections '{MONGO_COLLECTION_NAME}', '{MONGO_EMAIL_COLLECTION_NAME}'."
+        )
+    except PyMongoError as e:
+        logger.critical(f"Failed to connect to MongoDB: {e}")
+        exit(1)
+    await bot.polling()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
