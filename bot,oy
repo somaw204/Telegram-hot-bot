@@ -2,9 +2,11 @@ import asyncio
 import datetime
 import json
 import logging
+import os
 import psutil
 import requests
 import socket
+import sys
 from io import BytesIO
 
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -38,6 +40,8 @@ MONGO_EMAIL_COLLECTION_NAME = "email_accounts"
 DEFAULT_START_BALANCE = 0
 ADMIN_USER_IDS = [7867569326, 7608643035, 5309088318]
 MAINTENANCE_MODE = False
+MEMORY_PERCENT_THRESHOLD = float(os.getenv("MEMORY_PERCENT_THRESHOLD", "90"))
+RESOURCE_MONITOR_INTERVAL = int(os.getenv("RESOURCE_MONITOR_INTERVAL", "30"))
 
 
 logging.basicConfig(
@@ -745,8 +749,17 @@ async def maintenance_mode_command(message: types.Message):
 # --- Main Entrypoint ---
 
 
+async def monitor_resources():
+    while True:
+        if psutil.virtual_memory().percent > MEMORY_PERCENT_THRESHOLD:
+            logger.warning("High memory usage; restarting")
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        await asyncio.sleep(RESOURCE_MONITOR_INTERVAL)
+
+
 async def run_bot():
     global db_collection, email_collection
+    asyncio.create_task(monitor_resources())
     while True:
         try:
             client = AsyncIOMotorClient(MONGO_URI)
