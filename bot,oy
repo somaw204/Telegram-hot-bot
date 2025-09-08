@@ -745,21 +745,22 @@ async def maintenance_mode_command(message: types.Message):
 # --- Main Entrypoint ---
 
 
-async def main():
+async def run_bot():
     global db_collection, email_collection
-    try:
-        client = AsyncIOMotorClient(MONGO_URI)
-        db = client[MONGO_DB_NAME]
-        db_collection = db[MONGO_COLLECTION_NAME]
-        email_collection = db[MONGO_EMAIL_COLLECTION_NAME]
-        logger.info(
-            f"Successfully connected to MongoDB database '{MONGO_DB_NAME}' and collections '{MONGO_COLLECTION_NAME}', '{MONGO_EMAIL_COLLECTION_NAME}'."
-        )
-    except PyMongoError as e:
-        logger.critical(f"Failed to connect to MongoDB: {e}")
-        exit(1)
-    await bot.polling()
+    while True:
+        try:
+            client = AsyncIOMotorClient(MONGO_URI)
+            db = client[MONGO_DB_NAME]
+            db_collection = db[MONGO_COLLECTION_NAME]
+            email_collection = db[MONGO_EMAIL_COLLECTION_NAME]
+            logger.info(
+                f"Successfully connected to MongoDB database '{MONGO_DB_NAME}' and collections '{MONGO_COLLECTION_NAME}', '{MONGO_EMAIL_COLLECTION_NAME}'."
+            )
+            await bot.polling()
+        except Exception as exc:
+            logger.exception("Polling failed, restarting in 5s", exc_info=exc)
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(run_bot())
